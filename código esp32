@@ -1,0 +1,120 @@
+
+// ========================================
+// CERRADURA INTELIGENTE
+// CONTROL REMOTO: ESP32 Y BLYNK
+// ========================================
+
+// Datos de identificacion de Blynk
+#define BLYNK_TEMPLATE_ID "TMPL2QyTk75X9"
+#define BLYNK_TEMPLATE_NAME "Cerradura"
+#define BLYNK_AUTH_TOKEN "TU_AUTH_TOKEN"
+
+// Librerias necesarias
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+
+// ========================================
+// CONFIGURACION WIFI
+// ========================================
+
+// Nombre de la red WiFi
+char ssid[] = "NOMBRE_DE_TU_WIFI";
+
+// Contrasena de la red WiFi
+char pass[] = "CONTRASENA_DE_TU_WIFI";
+
+// ========================================
+// CONEXION AL ARDUINO UNO
+// ========================================
+
+// GPIO 26 del ESP32 conectado a A3
+// del Arduino Uno
+
+#define SENAL_ARDUINO 26
+
+// ========================================
+// CONTROL DE APERTURA
+// ========================================
+
+// Indica si existe una senal activa
+bool pulsoActivo = false;
+
+// Guarda el momento en que comienza el pulso
+unsigned long inicioPulso = 0;
+
+// ========================================
+// BOTON VIRTUAL V0 DE BLYNK
+// ========================================
+
+BLYNK_WRITE(V0) {
+
+  // Leer el estado del boton
+  int estado = param.asInt();
+
+  // Si el boton fue presionado y
+  // no existe otro pulso activo
+  if (estado == 1 && !pulsoActivo) {
+
+    Serial.println("BOTON PRESIONADO");
+    Serial.println("ENVIANDO ORDEN AL ARDUINO");
+
+    // Enviar 3.3V por GPIO 26
+    digitalWrite(SENAL_ARDUINO, HIGH);
+
+    // Guardar tiempo inicial
+    inicioPulso = millis();
+
+    // Indicar que el pulso esta activo
+    pulsoActivo = true;
+  }
+}
+
+// ========================================
+// CONFIGURACION INICIAL
+// ========================================
+
+void setup() {
+
+  // Iniciar Monitor Serie
+  Serial.begin(115200);
+
+  // Mantener la salida en LOW al iniciar
+  digitalWrite(SENAL_ARDUINO, LOW);
+
+  // Configurar GPIO 26 como salida
+  pinMode(SENAL_ARDUINO, OUTPUT);
+
+  Serial.println("INICIANDO ESP32");
+
+  Serial.println("CONECTANDO A WIFI Y BLYNK");
+
+  // Conectar el ESP32 a internet y Blynk
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  Serial.println("SISTEMA LISTO");
+}
+
+// ========================================
+// PROGRAMA PRINCIPAL
+// ========================================
+
+void loop() {
+
+  // Mantener comunicacion con Blynk
+  Blynk.run();
+
+  // Comprobar si ha terminado el pulso
+  // Duracion configurada: 1000 ms
+
+  if (pulsoActivo &&
+      millis() - inicioPulso >= 1000) {
+
+    // Finalizar la senal al Arduino
+    digitalWrite(SENAL_ARDUINO, LOW);
+
+    // Permitir una nueva orden
+    pulsoActivo = false;
+
+    Serial.println("ORDEN FINALIZADA");
+  }
+}
