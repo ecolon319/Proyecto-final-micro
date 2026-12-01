@@ -1,0 +1,778 @@
+
+#include <SPI.h>
+#include <MFRC522.h>
+#include <Keypad.h>
+#include <Adafruit_Fingerprint.h>
+
+// ========================================
+// CERRADURA INTELIGENTE
+// CONTROL PRINCIPAL: ARDUINO UNO
+// ========================================
+
+// ========================================
+// LECTOR RFID RC522
+// ========================================
+
+// Pines de comunicacion del RFID
+#define SS_PIN 10
+#define RST_PIN A0
+
+MFRC522 rfid(SS_PIN, RST_PIN);
+
+// UID de las dos tarjetas autorizadas
+byte tarjetasAutorizadas[][4] = {
+  {0x71, 0xE8, 0x83, 0x63},
+  {0x56, 0xBA, 0xF0, 0x1F}
+};
+
+const byte cantidadTarjetas = 2;
+
+// ========================================
+// LEDS INDICADORES
+// ========================================
+
+// Verde: acceso autorizado
+// Rojo: acceso denegado
+
+#define LED_VERDE A1
+#define LED_ROJO A2
+
+// ========================================
+// RELE Y SOLENOIDE
+// ========================================
+
+// Pin que controla el modulo de rele
+#define RELE A4
+
+// Configuracion del rele activo en HIGH
+const byte RELE_ENCENDIDO = HIGH;
+const byte RELE_APAGADO = LOW;
+
+// Tiempo de apertura: 3 segundos
+const unsigned long TIEMPO_APERTURA = 3000;
+
+// ========================================
+// COMUNICACION CON EL ESP32
+// ========================================
+
+// GPIO 26 del ESP32 conectado a A3
+// Resistencia de 10k entre A3 y GND
+#define SENAL_ESP32 A3
+
+// ========================================
+// TECLADO MATRICIAL 4x4
+// ========================================
+
+const byte FILAS = 4;
+const byte COLUMNAS = 4;
+
+// Distribucion de las teclas
+char teclas[FILAS][COLUMNAS] = {
+  {'1', '2', '3', 'A'},
+  {'4', '5', '6', 'B'},
+  {'7', '8', '9', 'C'},
+  {'*', '0', '#', 'D'}
+};
+
+// Pines de las filas y columnas
+byte pinesFilas[FILAS] = {2, 3, 4, 5};
+byte pinesColumnas[COLUMNAS] = {6, 7, 8, 9};
+
+// Inicializacion del teclado
+Keypad teclado = Keypad(
+  makeKeymap(teclas),
+  pinesFilas,
+  pinesColumnas,
+  FILAS,
+  COLUMNAS
+);
+
+// ========================================
+// CONTRASENAS
+// ========================================
+
+// PIN para abrir la cerradura
+const char PIN_CORRECTO[] = "1234";
+
+// PIN de administrador para registrar huellas
+const char PIN_ADMIN[] = "8859";
+
+// Permitir el registro de nuevas huellas
+// Cambiar a false para deshabilitar el registro
+const bool REGISTRO_HABILITADO = true;
+
+// Almacenar los numeros ingresados
+char entrada[5] = "";
+byte longitudEntrada = 0;
+
+// ========================================
+// MODOS DEL TECLADO
+// ========================================
+
+enum ModoTeclado {
+  MODO_NORMAL,
+  MODO_ADMIN,
+  MODO_ID_HUELLA
+};
+
+// El sistema comienza en modo normal
+ModoTeclado modo = MODO_NORMAL;
+
+// ========================================
+// SENSOR DE HUELLAS AS608
+// ========================================
+
+// TX del sensor conectado a D0 (RX)
+// RX del sensor conectado a D1 (TX)
+
+// El puerto Serial se dedica al sensor
+Adafruit_Fingerprint huella(&Serial);
+
+// Estado de disponibilidad del lector
+bool lectorDisponible = false;
+
+// Evita reconocer repetidamente el mismo dedo
+bool dedoRetirado = true;
+
+// ========================================
+// PARPADEO DEL LED VERDE
+// ========================================
+
+void parpadearVerde(byte veces) {
+
+  digitalWrite(LED_ROJO, LOW);
+
+  for (byte i = 0; i < veces; i++) {
+
+    digitalWrite(LED_VERDE, HIGH);
+    delay(250);
+
+    digitalWrite(LED_VERDE, LOW);
+    delay(250);
+  }
+}
+
+// ========================================
+// PARPADEO DEL LED ROJO
+// ========================================
+
+void parpadearRojo(byte veces) {
+
+  digitalWrite(LED_VERDE, LOW);
+
+  for (byte i = 0; i < veces; i++) {
+
+    digitalWrite(LED_ROJO, HIGH);
+    delay(300);
+
+    digitalWrite(LED_ROJO, LOW);
+    delay(300);
+  }
+}
+
+// ========================================
+// ERROR DURANTE REGISTRO DE HUELLAS
+// ========================================
+
+void errorRegistro() {
+
+  // Mantener el rele desactivado
+  digitalWrite(RELE, RELE_APAGADO);
+
+  // Encender el LED rojo
+  digitalWrite(LED_VERDE, LOW);
+  digitalWrite(LED_ROJO, HIGH);
+
+  delay(3000);
+
+  digitalWrite(LED_ROJO, LOW);
+}
+
+// ========================================
+// CONTROL DEL SOLENOIDE MEDIANTE RELE
+// ========================================
+
+// Activar el rele
+void desbloquearCerradura() {
+
+  digitalWrite(RELE, RELE_ENCENDIDO);
+}
+
+// Desactivar el rele
+void bloquearCerradura() {
+
+  digitalWrite(RELE, RELE_APAGADO);
+}
+
+// ========================================
+// CONTROL GENERAL DE ACCESO
+// ========================================
+
+void indicarAcceso(bool autorizado) {
+
+  if (autorizado) {
+
+    // Acceso correcto
+    digitalWrite(LED_ROJO, LOW);
+    digitalWrite(LED_VERDE, HIGH);
+
+    // Activar la cerradura
+    desbloquearCerradura();
+
+    // Mantener abierta durante 3 segundos
+    delay(TIEMPO_APERTURA);
+
+    // Volver a bloquear
+    bloquearCerradura();
+
+    digitalWrite(LED_VERDE, LOW);
+
+  } else {
+
+    // Acceso incorrecto
+    bloquearCerradura();
+
+    digitalWrite(LED_VERDE, LOW);
+    digitalWrite(LED_ROJO, HIGH);
+
+    delay(3000);
+
+    digitalWrite(LED_ROJO, LOW);
+  }
+}
+
+// ========================================
+// BORRAR NUMEROS INGRESADOS
+// ========================================
+
+void limpiarEntrada() {
+
+  longitudEntrada = 0;
+  entrada[0] = '\0';
+}
+
+// ========================================
+// CONFIGURACION INICIAL
+// ========================================
+
+void setup() {
+
+  // Mantener rele apagado al iniciar
+  digitalWrite(RELE, RELE_APAGADO);
+  pinMode(RELE, OUTPUT);
+
+  // Configurar entrada del ESP32
+  pinMode(SENAL_ESP32, INPUT);
+
+  // Configurar los LEDs como salidas
+  pinMode(LED_VERDE, OUTPUT);
+  pinMode(LED_ROJO, OUTPUT);
+
+  digitalWrite(LED_VERDE, LOW);
+  digitalWrite(LED_ROJO, LOW);
+
+  // Iniciar comunicacion SPI del RFID
+  SPI.begin();
+  rfid.PCD_Init();
+
+  // Iniciar sensor de huellas
+  huella.begin(57600);
+
+  delay(500);
+
+  // Verificar comunicacion con el AS608
+  if (huella.verifyPassword()) {
+
+    lectorDisponible = true;
+
+    // Dos parpadeos verdes:
+    // sensor detectado correctamente
+    parpadearVerde(2);
+
+  } else {
+
+    lectorDisponible = false;
+
+    // Tres parpadeos rojos:
+    // error de comunicacion
+    parpadearRojo(3);
+  }
+}
+
+// ========================================
+// VERIFICAR TARJETAS RFID
+// ========================================
+
+void verificarRFID() {
+
+  // Comprobar si hay una tarjeta presente
+  if (!rfid.PICC_IsNewCardPresent()) {
+    return;
+  }
+
+  // Leer el UID de la tarjeta
+  if (!rfid.PICC_ReadCardSerial()) {
+    return;
+  }
+
+  bool autorizado = false;
+
+  // Las tarjetas autorizadas tienen UID
+  // de cuatro bytes
+  if (rfid.uid.size == 4) {
+
+    // Comparar con todas las tarjetas
+    // almacenadas en el programa
+    for (byte t = 0; t < cantidadTarjetas; t++) {
+
+      bool coincide = true;
+
+      for (byte i = 0; i < 4; i++) {
+
+        if (rfid.uid.uidByte[i] !=
+            tarjetasAutorizadas[t][i]) {
+
+          coincide = false;
+          break;
+        }
+      }
+
+      // Si encuentra una tarjeta autorizada
+      if (coincide) {
+
+        autorizado = true;
+        break;
+      }
+    }
+  }
+
+  // Finalizar comunicacion con la tarjeta
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  // Conceder o denegar acceso
+  indicarAcceso(autorizado);
+}
+
+// ========================================
+// ESPERAR QUE COLOQUEN EL DEDO
+// ========================================
+
+bool esperarDedo(unsigned long tiempoMaximo) {
+
+  unsigned long inicio = millis();
+
+  while (millis() - inicio < tiempoMaximo) {
+
+    uint8_t resultado = huella.getImage();
+
+    // Dedo detectado
+    if (resultado == FINGERPRINT_OK) {
+      return true;
+    }
+
+    // Error del sensor
+    if (resultado != FINGERPRINT_NOFINGER) {
+      return false;
+    }
+
+    delay(100);
+  }
+
+  // Tiempo de espera agotado
+  return false;
+}
+
+// ========================================
+// ESPERAR QUE RETIREN EL DEDO
+// ========================================
+
+bool esperarRetirarDedo(
+  unsigned long tiempoMaximo
+) {
+
+  unsigned long inicio = millis();
+
+  while (millis() - inicio < tiempoMaximo) {
+
+    uint8_t resultado = huella.getImage();
+
+    // El dedo fue retirado
+    if (resultado == FINGERPRINT_NOFINGER) {
+      return true;
+    }
+
+    if (resultado != FINGERPRINT_OK) {
+      return false;
+    }
+
+    delay(100);
+  }
+
+  return false;
+}
+
+// ========================================
+// REGISTRAR NUEVA HUELLA
+// ========================================
+
+void registrarHuella(uint8_t id) {
+
+  // Verificar disponibilidad del sensor
+  if (!lectorDisponible) {
+
+    errorRegistro();
+    return;
+  }
+
+  // Evitar sobrescribir huellas existentes
+  if (huella.loadModel(id) == FINGERPRINT_OK) {
+
+    errorRegistro();
+    return;
+  }
+
+  // PASO 1:
+  // Tres parpadeos verdes indican que
+  // se debe colocar el dedo
+
+  parpadearVerde(3);
+
+  if (!esperarDedo(20000)) {
+
+    errorRegistro();
+    return;
+  }
+
+  // Guardar primera captura
+  if (huella.image2Tz(1) != FINGERPRINT_OK) {
+
+    errorRegistro();
+    return;
+  }
+
+  // PASO 2:
+  // Dos parpadeos verdes indican que
+  // se debe retirar el dedo
+
+  parpadearVerde(2);
+
+  if (!esperarRetirarDedo(15000)) {
+
+    errorRegistro();
+    return;
+  }
+
+  delay(600);
+
+  // PASO 3:
+  // Un parpadeo verde indica que debe
+  // colocarse nuevamente el mismo dedo
+
+  parpadearVerde(1);
+
+  if (!esperarDedo(20000)) {
+
+    errorRegistro();
+    return;
+  }
+
+  // Guardar segunda captura
+  if (huella.image2Tz(2) != FINGERPRINT_OK) {
+
+    errorRegistro();
+    return;
+  }
+
+  // Comparar las dos capturas y crear modelo
+  if (huella.createModel() != FINGERPRINT_OK) {
+
+    errorRegistro();
+    return;
+  }
+
+  // Guardar la huella en la memoria del AS608
+  if (huella.storeModel(id) != FINGERPRINT_OK) {
+
+    errorRegistro();
+    return;
+  }
+
+  // Registro exitoso
+  digitalWrite(LED_ROJO, LOW);
+  digitalWrite(LED_VERDE, HIGH);
+
+  delay(3000);
+
+  digitalWrite(LED_VERDE, LOW);
+
+  dedoRetirado = false;
+}
+
+// ========================================
+// VERIFICAR HUELLA DACTILAR
+// ========================================
+
+void verificarHuella() {
+
+  // No intentar leer si el sensor
+  // no esta disponible
+  if (!lectorDisponible) {
+    return;
+  }
+
+  static unsigned long ultimaLectura = 0;
+
+  // Leer cada 150 milisegundos
+  if (millis() - ultimaLectura < 150) {
+    return;
+  }
+
+  ultimaLectura = millis();
+
+  // Capturar imagen de la huella
+  uint8_t resultado = huella.getImage();
+
+  // No hay dedo presente
+  if (resultado == FINGERPRINT_NOFINGER) {
+
+    dedoRetirado = true;
+    return;
+  }
+
+  if (resultado != FINGERPRINT_OK) {
+    return;
+  }
+
+  // Evitar lecturas repetidas
+  if (!dedoRetirado) {
+    return;
+  }
+
+  dedoRetirado = false;
+
+  // Convertir imagen en datos biometricos
+  resultado = huella.image2Tz();
+
+  if (resultado != FINGERPRINT_OK) {
+
+    indicarAcceso(false);
+    return;
+  }
+
+  // Buscar coincidencia en la memoria
+  resultado = huella.fingerFastSearch();
+
+  if (resultado == FINGERPRINT_OK) {
+
+    // Huella autorizada
+    indicarAcceso(true);
+
+  } else if (resultado == FINGERPRINT_NOTFOUND) {
+
+    // Huella no registrada
+    indicarAcceso(false);
+  }
+}
+
+// ========================================
+// VERIFICAR TECLADO NUMERICO
+// ========================================
+
+void verificarTeclado() {
+
+  // Detectar tecla presionada
+  char tecla = teclado.getKey();
+
+  if (tecla == NO_KEY) {
+    return;
+  }
+
+  // D cancela cualquier operacion
+  if (tecla == 'D') {
+
+    limpiarEntrada();
+    modo = MODO_NORMAL;
+
+    return;
+  }
+
+  // Asterisco borra la entrada
+  if (tecla == '*') {
+
+    limpiarEntrada();
+
+    return;
+  }
+
+  // A permite entrar al modo administrador
+  if (tecla == 'A' &&
+      modo == MODO_NORMAL &&
+      REGISTRO_HABILITADO) {
+
+    limpiarEntrada();
+
+    modo = MODO_ADMIN;
+
+    parpadearVerde(1);
+
+    return;
+  }
+
+  // Numeral confirma la entrada
+  if (tecla == '#') {
+
+    // ====================================
+    // MODO NORMAL
+    // ====================================
+
+    if (modo == MODO_NORMAL) {
+
+      // Comparar PIN ingresado
+      bool correcto =
+        strcmp(entrada, PIN_CORRECTO) == 0;
+
+      limpiarEntrada();
+
+      indicarAcceso(correcto);
+
+      return;
+    }
+
+    // ====================================
+    // MODO ADMINISTRADOR
+    // ====================================
+
+    if (modo == MODO_ADMIN) {
+
+      // Verificar PIN administrativo
+      bool correcto =
+        strcmp(entrada, PIN_ADMIN) == 0;
+
+      limpiarEntrada();
+
+      if (correcto && lectorDisponible) {
+
+        // Solicitar ID de nueva huella
+        modo = MODO_ID_HUELLA;
+
+        parpadearVerde(2);
+
+      } else {
+
+        modo = MODO_NORMAL;
+
+        errorRegistro();
+      }
+
+      return;
+    }
+
+    // ====================================
+    // MODO REGISTRO DE HUELLAS
+    // ====================================
+
+    if (modo == MODO_ID_HUELLA) {
+
+      int id = 0;
+
+      // Convertir numeros ingresados
+      // en un ID numerico
+      for (byte i = 0; i < longitudEntrada; i++) {
+
+        id = id * 10 +
+          (entrada[i] - '0');
+      }
+
+      // Verificar rango permitido
+      bool idValido =
+        longitudEntrada > 0 &&
+        id >= 1 &&
+        id <= 127;
+
+      limpiarEntrada();
+
+      modo = MODO_NORMAL;
+
+      if (idValido) {
+
+        registrarHuella((uint8_t)id);
+
+      } else {
+
+        errorRegistro();
+      }
+
+      return;
+    }
+  }
+
+  // Guardar solamente teclas numericas
+  if (tecla >= '0' && tecla <= '9') {
+
+    // Limitar la entrada a cuatro numeros
+    if (longitudEntrada < 4) {
+
+      entrada[longitudEntrada] = tecla;
+
+      longitudEntrada++;
+
+      entrada[longitudEntrada] = '\0';
+    }
+  }
+}
+
+// ========================================
+// RECIBIR ORDEN DEL ESP32
+// ========================================
+
+void verificarESP32() {
+
+  // Guardar estado anterior de la entrada
+  static bool estadoAnterior = LOW;
+
+  // Leer la senal recibida por A3
+  bool estadoActual = digitalRead(SENAL_ESP32);
+
+  // Detectar cambio de LOW a HIGH
+  if (estadoActual == HIGH &&
+      estadoAnterior == LOW) {
+
+    // Orden de apertura recibida desde Blynk
+    indicarAcceso(true);
+  }
+
+  // Actualizar el estado anterior
+  estadoAnterior = estadoActual;
+}
+
+// ========================================
+// PROGRAMA PRINCIPAL
+// ========================================
+
+void loop() {
+
+  // Verificar orden remota de Blynk
+  verificarESP32();
+
+  // Verificar teclado numerico
+  verificarTeclado();
+
+  // Durante el registro de huellas,
+  // no revisar otros metodos locales
+  if (modo != MODO_NORMAL) {
+    return;
+  }
+
+  // Si se esta escribiendo un PIN,
+  // esperar hasta que se confirme
+  if (longitudEntrada > 0) {
+    return;
+  }
+
+  // Verificar tarjetas RFID
+  verificarRFID();
+
+  // Verificar huellas dactilares
+  verificarHuella();
+}
